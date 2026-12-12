@@ -1,0 +1,97 @@
+name: Check closed line offsets
+on:
+  push:
+    branches: [ci/check-closed-line-offsets]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PNPM_CONFIG_WORKSPACE_CONCURRENCY: "2"
+      PNPM_CONFIG_CHILD_CONCURRENCY: "2"
+      RAYON_NUM_THREADS: "2"
+      GOMAXPROCS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 016eed564eba8c9f10b576472689b97906f09da2
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1
+        with:
+          runtime: node@24
+          require-lockfile: true
+      - name: Check that the new tests fail on the original algorithm
+        run: |
+          file=packages/turf-line-offset/index.ts
+          git show "HEAD^:$file" > "$file"
+          pnpm --filter @turf/line-offset build
+          cp packages/turf-line-offset/dist/index.js packages/turf-line-offset/dist/before-1735.mjs
+          if pnpm --filter @turf/line-offset test:tape > "$RUNNER_TEMP/baseline" 2>&1; then
+            echo "Expected the original algorithm to leave a gap."
+            exit 1
+          fi
+          grep '^not ok ' "$RUNNER_TEMP/baseline"
+          test "$(grep -cE '^not ok [0-9]+ (starting at corner |reverse )' "$RUNNER_TEMP/baseline")" = 12
+          git restore --worktree -- "$file"
+      - name: Build all packages and verify generated documentation
+        run: |
+          pnpm build
+          pnpm run docs --write-all
+          git diff --exit-code
+      - name: Check rotation, reversal, open lines and MultiLineString outputs
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {lineString, multiLineString} from "./packages/turf-helpers/dist/index.js";
+          import {lineOffset} from "./packages/turf-line-offset/dist/index.js";
+          import {lineOffset as oldOffset} from "./packages/turf-line-offset/dist/before-1735.mjs";
+          const range=n=>Array.from({length:n},(_,i)=>i);
+          let closed=0,open=0,greatest=0;
+          function near(a,b){
+            assert.equal(a.length,b.length);
+            for(let i=0;i<a.length;i++) {
+              const delta=Math.hypot(a[i][0]-b[i][0],a[i][1]-b[i][1]);
+              assert.ok(delta<1e-9, JSON.stringify([i,delta,a[i],b[i]]));
+              greatest=Math.max(delta,greatest);
+            }
+          }
+          const rotate=(list,k)=>list.slice(k).concat(list.slice(0,k));
+          for(const n of range(25).map(i=>i+3)){
+           const points=range(n).map(i=>{
+             const a=(i+0.17)*Math.PI*2/n;
+             return [2+8*Math.cos(a),3+5*Math.sin(a)];
+           })
+           for(const d of [-0.5,-0.1,0,0.1,0.5]) {
+             const input=lineString([...points,points[0]]);
+             const out=lineOffset(input,d,{units:'degrees'}).geometry.coordinates;
+             assert.deepEqual(out.at(-1),out[0]);
+             assert.notEqual(out.at(-1),out[0]);
+             const initial=JSON.stringify(input);
+             for (const k of range(n)) {
+               const a=rotate(points,k)
+               const ring=[...a,a[0]];
+               const forward=lineOffset(lineString(ring),d,{units:'degrees'}).geometry.coordinates;
+               const back=lineOffset(lineString(ring.slice().reverse()),-d,{units:'degrees'}).geometry.coordinates;
+               assert.deepEqual(forward.at(-1),forward[0]);
+               near(forward.slice(0,-1),rotate(out.slice(0,-1),k));
+               near(forward,back.reverse());
+               closed+=2;
+               const parts=multiLineString([a,ring],{label:"sample"});
+               const result=lineOffset(parts,d,{units:'degrees'});
+               assert.deepEqual(result.properties,{label:"sample"});
+               near(result.geometry.coordinates[1],forward);
+               near(result.geometry.coordinates[0],oldOffset(lineString(a),d,{units:'degrees'}).geometry.coordinates);
+               open++;
+             }
+             assert.equal(JSON.stringify(input),initial);
+           }
+          }
+          console.log(JSON.stringify({closed,open,greatest}))
+          JS
+      - name: Run repository lint and all workspace tests
+        run: pnpm test
