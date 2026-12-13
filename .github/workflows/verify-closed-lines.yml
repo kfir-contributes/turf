@@ -18,8 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 556209452942bd59769c543961aca1597477510f
-          fetch-depth: 3
+          ref: 389ac9c8fa9824693b716ba740074bbe6c8fce53
+          fetch-depth: 4
           persist-credentials: false
       - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1
         with:
@@ -28,8 +28,8 @@ jobs:
       - name: Check that the new tests fail on the original algorithm
         run: |
           file=packages/turf-line-offset/index.ts
-          test "$(git rev-parse HEAD~2)" = "a7d3727b49d8cdb9d0ad87fb66dcab6f66abfa12"
-          git show "HEAD~2:$file" > "$file"
+          test "$(git rev-parse HEAD~3)" = "a7d3727b49d8cdb9d0ad87fb66dcab6f66abfa12"
+          git show "HEAD~3:$file" > "$file"
           pnpm --filter @turf/line-offset build
           cp packages/turf-line-offset/dist/index.js packages/turf-line-offset/dist/before-1735.mjs
           if pnpm --filter @turf/line-offset test:tape > "$RUNNER_TEMP/baseline" 2>&1; then
@@ -41,6 +41,21 @@ jobs:
           grep -E '^not ok [0-9]+ both joins use the vertical segment$' "$RUNNER_TEMP/baseline"
           grep -E '^not ok [0-9]+ linestring-same-start-end$' "$RUNNER_TEMP/baseline"
           test "$(grep -c '^not ok ' "$RUNNER_TEMP/baseline")" = 14
+          git restore --worktree -- "$file"
+      - name: Show that the first patch closes the line at the wrong point
+        run: |
+          file=packages/turf-line-offset/index.ts
+          test "$(git rev-parse HEAD^)" = "556209452942bd59769c543961aca1597477510f"
+          git show "HEAD^:$file" > "$file"
+          pnpm --filter @turf/line-offset build
+          cp packages/turf-line-offset/dist/index.js packages/turf-line-offset/dist/first-join.mjs
+          if pnpm --filter @turf/line-offset test:tape > "$RUNNER_TEMP/split" 2>&1; then
+            echo "Expected a displaced split on the earlier version"
+            exit 1
+          fi
+          grep -A 8 -E '^not ok [0-9]+ shift the split along its normal$' "$RUNNER_TEMP/split"
+          grep -F -- '-0.4571' "$RUNNER_TEMP/split"
+          test "$(grep -c '^not ok ' "$RUNNER_TEMP/split")" = 1
           git restore --worktree -- "$file"
       - name: Build all packages and verify generated documentation
         run: |
@@ -105,5 +120,13 @@ jobs:
             --output "$RUNNER_TEMP/check-offsets.mjs"
           echo "254541188b891a404cb527f76a9cf67772170662ae7481fdd37f033245373620  $RUNNER_TEMP/check-offsets.mjs" | sha256sum --check
           node "$RUNNER_TEMP/check-offsets.mjs" before-1735.mjs index.js
+      - name: Verify every original corner after splitting a straight side and compare shallow turns
+        run: |
+          cd packages/turf-line-offset/dist
+          curl --fail --silent --show-error --retry 2 --max-time 30 \
+            'https://raw.githubusercontent.com/kfir-contributes/kfir-contributes/5bfe1299fc90fab13e5dc8d58982935da072f757/walkthroughs/check-straight-offsets.mjs' \
+            --output "$RUNNER_TEMP/check-straight-offsets.mjs"
+          echo "c1b2a00d1ecc8ed1f0ff5df393a2f54cb9ed5181c26577f9d6e59f33707e18bd  $RUNNER_TEMP/check-straight-offsets.mjs" | sha256sum --check
+          node "$RUNNER_TEMP/check-straight-offsets.mjs" first-join.mjs index.js
       - name: Run repository lint and all workspace tests
         run: pnpm test
